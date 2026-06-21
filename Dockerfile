@@ -43,19 +43,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && ln -sf /usr/bin/pip3 /usr/bin/pip \
     && rm -rf /var/lib/apt/lists/*
 
-# Bun (gestor de paquetes usado por el monorepo de voicebox)
-RUN curl -fsSL https://bun.sh/install | bash
-ENV PATH="/root/.bun/bin:${PATH}"
-
-WORKDIR /workspace
-
-# Clonar el repositorio de voicebox
-RUN git clone https://github.com/jamiepine/voicebox.git . && \
-    git checkout main
-
-# Instalar dependencias JS (necesarias para algunos scripts del backend)
-RUN bun install --frozen-lockfile || bun install
-
 # Crear venv e instalar dependencias Python con CUDA 12.8 explícito
 RUN python -m venv /opt/venv
 ENV PATH="/opt/venv/bin:${PATH}"
@@ -67,17 +54,45 @@ RUN pip install --upgrade pip wheel setuptools && \
         torch torchvision torchaudio \
         --index-url https://download.pytorch.org/whl/cu128
 
+WORKDIR /workspace
+
+# Clonar el repositorio de voicebox
+RUN git clone https://github.com/jamiepine/voicebox.git . && \
+    git checkout main
+
 # Instalar dependencias de piper-phonemize desde el índice personalizado
 RUN pip install --no-cache-dir \
         piper-phonemize -f \
         https://k2-fsa.github.io/icefall/piper_phonemize.html || true
 
 # Instalar requirements.txt del backend
+# (uvicorn, fastapi, sqlalchemy, torch, torchvision, soundfile, librosa,
+#  python-multipart, huggingface_hub — sin versiones pinneadas, lo cual es
+#  frágil en producción. Pinneamos las críticas abajo.)
 RUN pip install --no-cache-dir -r backend/requirements.txt
 
 # Instalar chatterbox-tts SIN deps (como hace el setup oficial,
 # porque pinea numpy/torch incompatibles con Python 3.12+)
+# y luego re-instalamos manualmente las sub-deps que SÍ queremos, en
+# versiones compatibles con nuestro torch cu128.
 RUN pip install --no-deps --no-cache-dir chatterbox-tts || true
+RUN pip install --no-cache-dir \
+        "conformer" \
+        "s3tokenizer" \
+        "resemble-perth" \
+        "omegaconf" \
+        "hydra-core" \
+        "einops" \
+        "numpy<2.1" \
+    || true
+
+# Dependencias para text normalization español (usado por normalize_text.py).
+# Se instalan AQUÍ (en el builder) y se copian al runtime en el venv,
+# en lugar de hacer pip install en cada arranque del contenedor.
+RUN pip install --no-cache-dir \
+        "num2words" \
+        "phonemizer" \
+        "py-espeak-ng"
 
 # Dependencias de dev (ruff, pytest) — opcionales, útiles para debugging
 RUN pip install --no-cache-dir ruff pytest pyinstaller
@@ -242,50 +257,27 @@ def _int_to_roman(n: int) -> str:
 
 
 def _int_to_spanish_words(n: int) -> str:
-    """Convierte entero a palabras en español. Usa espeak-ng como fallback
-    si no hay un diccionario local. Para números grandes (años) espeak-ng
-    los lee correctamente: 2024 -> "dos mil veinticuatro"."""
+    """Convierte entero a palabras en español.
+    Para 0-99 usa una tabla local con apócopes correctos
+    (más rápido y predecible que espeak-ng).
+    Para >= 100 delega a num2words, que maneja bien los años
+    (ej: 2024 -> 'dos mil veinticuatro')."""
     try:
-        # phonemizer con espeak-ng en español: la salida fonética
-        # contiene la lectura hablada, pero queremos la forma ortográfica.
-        # Usamos espeak-ng directamente con --pho-off y captura de salida.
-        import subprocess
-        result = subprocess.run(
-            ['espeak-ng', '-v', 'es', '-q', '--pho', str(n)],
-            capture_output=True, text=True, timeout=5,
-        )
-        # La salida de --pho es fonética, no sirve. Usamos otro método:
-        # espeak-ng con -s (speed) y stdout captura el texto que dice,
-        # pero no devuelve el texto. La forma estándar es usar el traductor
-        # interno. Solución práctica: delegar al espeak con la opción de
-        # deletrear el número palabra por palabra.
         return _espeak_number_to_words(n)
     except Exception:
         return str(n)
 
 
 def _espeak_number_to_words(n: int) -> str:
-    """Usa espeak-ng para obtener la lectura hablada de un número en español.
-    espeak-ng tiene reglas fonéticas robustas para todos los rangos numéricos
-    en español, incluyendo años (2024 -> 'dos mil veinticuatro')."""
-    import subprocess
-    try:
-        # El truco: espeak-ng con --ipa y -v es devuelve la transcripción
-        # fonética IPA del número, no la forma ortográfica. Para obtener
-        # la forma escrita, usamos un mapeo manual de los casos comunes
-        # y delegamos a espeak-ng solo para casos ambiguos.
-        if 0 <= n < 100:
-            return _UNITS_TENS_ES.get(n, str(n))
-        # Para >= 100, usamos espeak-ng indirectamente: el modelo de
-        # voicebox termina fonetizando, así que le pasamos el número
-        # tal cual y dejamos que el TTS lo procese — pero con la
-        # conversión a dígitos hablados primero.
-        # En la práctica, lo más confiable es num2words como fallback:
-        from num2words import num2words
-        return num2words(n, lang='es')
-    except ImportError:
-        # Sin num2words, devolvemos el número tal cual (mejor que nada)
-        return str(n)
+    """Convierte entero a palabras en español.
+    0-99 -> tabla local con apócopes correctos.
+    >= 100 -> num2words (incluye años: 2024 -> 'dos mil veinticuatro').
+    Nota: espeak-ng devuelve transcripción fonética (--pho/--ipa), no
+    la forma ortográfica, por lo que NO se usa para esto."""
+    if 0 <= n < 100:
+        return _UNITS_TENS_ES.get(n, str(n))
+    from num2words import num2words
+    return num2words(n, lang='es')
 
 
 # Tabla base 0-99 en español (apócopes correctos)
@@ -457,8 +449,13 @@ if [ "${VOICEBOX_NORMALIZE_NUMBERS:-0}" = "1" ]; then
         exit 1
     fi
     echo "[entrypoint] espeak-ng version: $(espeak-ng --version 2>&1 | head -n1)"
-    # Asegurar que num2words está disponible (fallback para >100)
-    pip install --quiet num2words phonemizer 2>/dev/null || true
+    # num2words y phonemizer vienen pre-instalados en el venv del builder.
+    # Si por alguna razón faltan, falla rápido (no hacemos pip install aquí
+    # porque ya no hay network garantizado en runtime).
+    python -c "import num2words, phonemizer" || {
+        echo "[entrypoint] ERROR: num2words o phonemizer no están en el venv"
+        exit 1
+    }
 fi
 
 # Instalar el middleware de normalización dentro del paquete backend.

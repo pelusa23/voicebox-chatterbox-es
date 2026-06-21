@@ -1,0 +1,87 @@
+# =============================================================================
+# .dockerignore para el build context de voicebox-runpod
+# =============================================================================
+# El contexto de build es la carpeta voicebox-runpod/ misma. Solo contiene
+# Dockerfile, README.md y este .dockerignore, así que las exclusiones son
+# las estándar de un repo de proyecto Python.
+# =============================================================================
+
+# --- Git ---
+.git
+.gitignore
+.gitattributes
+
+# --- Docker ---
+.dockerignore
+Dockerfile
+docker-compose.yml
+.docker/
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+.venv/
+venv/
+env/
+.python-version
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.tox/
+*.egg-info/
+dist/
+build/
+*.whl
+
+# --- Node / JS (no usamos, pero por si se cuela algo) ---
+node_modules/
+.npm/
+.bun/
+.pnpm-store/
+package-lock.json
+yarn.lock
+
+# --- Editores / IDEs ---
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# --- Archivos locales del usuario ---
+*.log
+*.tmp
+*.bak
+~$*
+
+# Secretos y configuración local (CRÍTICO)
+.env
+.env.*
+*.pem
+*.key
+*.crt
+secrets/
+config.local.*
+
+# Modelos de ML — se descargan en runtime desde HuggingFace, no se copian
+*.bin
+*.safetensors
+*.pt
+*.pth
+*.onnx
+*.gguf
+models/
+
+# Audio/video de pruebas
+*.mp3
+*.wav
+*.ogg
+*.flac
+*.mp4
+*.mkv
